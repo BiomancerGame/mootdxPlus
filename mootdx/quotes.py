@@ -347,10 +347,10 @@ class StdQuotes(BaseQuotes):
         stat = data.iloc[0]
         market_cap = data.iloc[1] if len(data) > 1 else {}
         limits = data.iloc[2] if len(data) > 2 else {}
-        up_count = round(float(_value(stat, 'price')) * 10)
-        down_count = round(float(_value(stat, 'open')) * 10)
-        neutral_count = round(float(_value(stat, 'low')) * 10)
-        total_count = round(float(_value(stat, 'high')) * 10)
+        up_count = round(float(_value(stat, 'price')))
+        down_count = round(float(_value(stat, 'open')))
+        neutral_count = round(float(_value(stat, 'low')))
+        total_count = round(float(_value(stat, 'high')))
 
         result = {
             'up_count': up_count,
@@ -361,8 +361,8 @@ class StdQuotes(BaseQuotes):
             'total_amount': _value(stat, 'amount'),
             'total_volume': _value(stat, 'vol', _value(stat, 'volume')),
             'total_market_cap': float(_value(market_cap, 'price')) * 1e10 if len(data) > 1 else 0.0,
-            'limit_up_count': round(float(_value(limits, 'price')) * 10) if len(data) > 2 else 0,
-            'limit_down_count': round(float(_value(limits, 'open')) * 10) if len(data) > 2 else 0,
+            'limit_up_count': round(float(_value(limits, 'price'))) if len(data) > 2 else 0,
+            'limit_down_count': round(float(_value(limits, 'open'))) if len(data) > 2 else 0,
         }
         return to_data(result)
 

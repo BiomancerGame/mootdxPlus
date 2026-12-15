@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pandas as pd
 
+from mootdx.logger import logger
+
 
 SHORTLINE_COLUMNS = [
     'market',
@@ -94,7 +96,43 @@ def _prepare_stats(stats):
     for column in STAT_COLUMNS:
         if column not in data.columns:
             data[column] = None
-    return data[['code'] + STAT_COLUMNS]
+
+    rows = []
+    duplicate_codes = []
+    conflict_codes = []
+    for code, group in data[['code'] + STAT_COLUMNS].groupby('code', sort=False):
+        if len(group) == 1:
+            rows.append(group.iloc[0].to_dict())
+            continue
+
+        duplicate_codes.append(code)
+        row = {'code': code}
+        has_conflict = False
+        for column in STAT_COLUMNS:
+            first = group[column].iloc[0]
+            if all(_same_stat_value(first, value) for value in group[column].iloc[1:]):
+                row[column] = first
+            else:
+                row[column] = pd.NA
+                has_conflict = True
+        if has_conflict:
+            conflict_codes.append(code)
+        rows.append(row)
+
+    if duplicate_codes:
+        logger.warning('shortline stats deduplicated %d duplicate code group(s)', len(duplicate_codes))
+    if conflict_codes:
+        logger.warning('shortline stats conflicting rows for code(s): %s', ', '.join(conflict_codes))
+
+    return pd.DataFrame(rows, columns=['code'] + STAT_COLUMNS)
+
+
+def _same_stat_value(left, right):
+    if pd.isna(left) and pd.isna(right):
+        return True
+    if pd.isna(left) or pd.isna(right):
+        return False
+    return left == right
 
 
 def _number(value):

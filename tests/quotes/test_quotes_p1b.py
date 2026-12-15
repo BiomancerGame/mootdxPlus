@@ -94,13 +94,36 @@ def test_market_stat_uses_tdx_statistics_indexes():
 
     data = make_client(fake_client=FakeClient()).market_stat()
 
-    assert data.iloc[0]['up_count'] == 1234
-    assert data.iloc[0]['down_count'] == 456
-    assert data.iloc[0]['neutral_count'] == 78
-    assert data.iloc[0]['total_count'] == 2000
-    assert data.iloc[0]['limit_up_count'] == 123
-    assert data.iloc[0]['limit_down_count'] == 45
+    assert data.iloc[0]['up_count'] == 123
+    assert data.iloc[0]['down_count'] == 46
+    assert data.iloc[0]['neutral_count'] == 8
+    assert data.iloc[0]['total_count'] == 200
+    assert data.iloc[0]['suspended_count'] == 23
+    assert data.iloc[0]['limit_up_count'] == 12
+    assert data.iloc[0]['limit_down_count'] == 4
     assert data.iloc[0]['total_market_cap'] == 88.8 * 1e10
+
+
+def test_market_stat_keeps_server_counter_scale():
+    class FakeClient:
+        def get_security_quotes(self, symbols):
+            return [
+                {'code': '880005', 'price': 546.0, 'open': 4951.0, 'low': 76.0, 'high': 5581.0,
+                 'amount': 9000, 'vol': 123},
+                {'code': '880001', 'price': 9491.57},
+                {'code': '880006', 'price': 47.0, 'open': 22.0},
+            ]
+
+    data = make_client(fake_client=FakeClient()).market_stat()
+
+    assert data.iloc[0]['up_count'] == 546
+    assert data.iloc[0]['down_count'] == 4951
+    assert data.iloc[0]['neutral_count'] == 76
+    assert data.iloc[0]['total_count'] == 5581
+    assert data.iloc[0]['suspended_count'] == 8
+    assert data.iloc[0]['limit_up_count'] == 47
+    assert data.iloc[0]['limit_down_count'] == 22
+    assert data.iloc[0]['total_market_cap'] == 9491.57 * 1e10
 
 
 def test_adapter_parses_auction_details():

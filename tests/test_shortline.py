@@ -1,3 +1,5 @@
+import logging
+
 import pandas as pd
 
 from mootdx.quotes import StdQuotes
@@ -114,3 +116,46 @@ def test_shortline_indicators_empty_input_returns_fixed_empty_frame():
 
     assert data.empty
     assert list(data.columns) == SHORTLINE_COLUMNS
+
+
+def test_shortline_stats_collapse_identical_duplicate_rows(caplog):
+    row = {
+        'code': '000001',
+        'beta_60': 1.2,
+        'rolling_pe': 8.5,
+        'free_float_shares_z': 2.0,
+        'limit_board_days': 5,
+        'limit_up_count': 3,
+    }
+    stats = pd.DataFrame([row, dict(row)])
+    client = make_client(FakeShortlineClient())
+
+    with caplog.at_level(logging.WARNING, logger='mootdx'):
+        data = client.shortline_indicators(['000001', '600036'], stats=stats)
+
+    assert len(data) == 2
+    assert list(data['code']) == ['000001', '600036']
+    assert data.loc[0, 'beta_60'] == 1.2
+    assert 'deduplicated 1 duplicate code group' in caplog.text
+
+
+def test_shortline_stats_mask_only_conflicting_fields(caplog):
+    stats = pd.DataFrame(
+        [
+            {'code': '000001', 'beta_60': 1.2, 'rolling_pe': 8.5, 'limit_board_days': 5},
+            {'code': '000001', 'beta_60': 1.3, 'rolling_pe': 8.5, 'limit_board_days': 5},
+        ]
+    )
+    client = make_client(FakeShortlineClient())
+
+    with caplog.at_level(logging.WARNING, logger='mootdx'):
+        data = client.shortline_indicators(['000001', '600036'], stats=stats)
+
+    assert len(data) == 2
+    row = data[data['code'] == '000001'].iloc[0]
+    assert pd.isna(row['beta_60'])
+    assert row['rolling_pe'] == 8.5
+    assert row['limit_board_days'] == 5
+    other = data[data['code'] == '600036'].iloc[0]
+    assert pd.isna(other['beta_60'])
+    assert 'conflicting rows for code(s): 000001' in caplog.text
