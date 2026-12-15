@@ -294,6 +294,24 @@ write_minute('C:/new_tdx/vipdoc/sh/minline/sh600036.lc1', minute_df, kind='lc1',
 append_minute('C:/new_tdx/vipdoc/sh/fzline/sh600036.lc5', five_minute_df, kind='lc5')
 ```
 
+更新日志
+--------
+
+### 2026-12-15
+
+- 修复 `market_stat()` 中上涨、下跌、平盘、总数及涨跌停家数被放大 10 倍的问题，家数直接使用行情字段的真实值。
+- 改进 `shortline_indicators()` 对重复统计数据的处理：完全相同的记录自动去重，同一代码的冲突字段置为缺失并输出告警，非冲突字段与其他证券保持可用。
+- 增加市场统计比例与短线统计重复记录的回归测试。
+
+### 2026-07-25
+
+- 新增结构化 F10、交易日历、TTL 缓存、JSON/records 序列化及命令行 JSON/CSV 输出。
+- 新增 `shortline_indicators()` 短线指标 Helper，并补充离线数据写入说明。
+
+### 2026-07-06
+
+- 新增 P2 数据补全能力：近期历史分时、分时副图、小走势图、GBBQ 股本变迁与换手率辅助计算、批量财务、巨潮公告检索、技术指标及通达信离线数据写入。
+
 参与贡献
 --------
 
