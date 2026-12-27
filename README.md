@@ -208,6 +208,43 @@ client.turnover('000001', date='2024-01-01', volume=1000000, filepath='C:/new_td
 client.finance_batch(['000001', '600036'])
 ```
 
+### 全量分页与批量行情的错误处理
+
+`bars_all()`、`index_bars_all()` 和 `transactions_all()` 新增两个只能按名称传入的参数：
+
+- `max_retries=None`：原客户端开启 `auto_retry` 时，明确断线或超时后最多额外重拉 2 轮；关闭时为 0。可指定非负整数，设为 `0` 即不重拉。
+- `total_timeout=None`：默认 `max(60, 3 × timeout)` 秒，可指定正有限秒数。建连和各轮分页共用预算；同步调用可能延迟返回，过期的页面不会作为成功结果交付。
+
+标准客户端每轮向同一服务器新建独立连接，失败轮全部丢弃，从第 0 条重读，不切换站点。正常空列表结束，非空短页保留；空页不保证服务器历史无遗漏。每页最多 800 条，`max_pages` 默认 K 线 200 页、分笔 100 页，设为 `None` 取消页数上限；触顶仍抛 `RuntimeError`。
+
+`bars_all()` 和 `index_bars_all()` 按行检查每一页。每行须有非空的 `date` 或 `datetime`，同一轮使用一致的时间键（`date` 优先，同时提供时两者均须非空），并至少有一个非空行情值：`open`、`high`、`low`、`close`、`price`、`vol`、`volume` 或 `amount`。数值 0 有效。非空 DataFrame 的列名须唯一，时间须在列中，不能只在索引中。坏行会使整轮以 `reason='invalid_response'` 失败，不跳行、不重试。历史分笔不套用此校验。
+
+三个全量接口只清理本轮独占的连接。若断开时 `shutdown()` 失败，会尝试关闭尚未释放的套接字，保留原始读取错误。
+
+**兼容变化**：全量接口遇到 `None`、不可识别的响应、网络恢复耗尽或超预算会抛出 `mootdx.exceptions.PaginationError`，即使原客户端 `raise_exception=False` 也不会静默返回前几页。可查看 `operation`、`symbol`、`start`、`attempt`（从 1 开始）和 `reason`。解析和业务异常不触发重拉。单页接口不变。注入客户端或覆盖的 `transactions()` 沿用原入口，不自动另建连接；若自定义入口已把失败转为空表，就无法再区分失败与正常结束。
+
+```python
+bars = client.bars_all('600036', max_retries=1, total_timeout=90)
+data, errors = client.quotes_batch(['000001', 'SH600036', 'bad'], on_error='collect')
+```
+
+`quotes_batch()` 每批最多 80 项。`on_error` 只能按名称传入：
+
+| 策略 | 行为 |
+|---|---|
+| `legacy`（默认） | 返回原行情表，校验失败返回空表，空批跳过；对校验失败、无响应和可识别缺漏汇总告警。 |
+| `raise` | 首个错误抛出 `mootdx.exceptions.QuoteBatchError`，从 `errors` 属性读取失败记录，不返回部分行情。 |
+| `skip` | 返回成功行情表，汇总告警。 |
+| `collect` | 返回两个 DataFrame：`(行情表, 错误表)`，空列表也保持该结构。 |
+
+增强策略接受单个字符串或字符串列表，代码为六位 ASCII 数字，可带大小写不敏感的 `sh`/`sz` 前缀。按市场、代码和出现次数逐条匹配，成功行恢复输入顺序。重复请求少回一条就记录一个缺漏，不复制报价。仅 `skip`/`collect` 在明确为证券参数错误时二分隔离；网络异常、无响应、普通校验错误和协议异常不拆批。无法识别或多出的回包按该子批协议错误处理。
+
+`raise` 不拆批定位。若能定位单项（包括缺漏），`QuoteBatchError.errors[0]` 保留输入位置，`batch_positions` 为 `None`。若多项请求整批失败且无法定位，`position`、`symbol`、`market`、`code` 均为 `None`，请读取异常的 `batch_positions`。例如 `(0, 1)` 表示这两项的请求失败，并不表示两只证券都无效；仅知道证券字段出错时，`kind` 为 `request`。
+
+增强策略把底层抛出的 `zlib.error`（含 tdxpy 包装的异常）记为 `protocol`，不拆批、不额外重试。`raise` 立即停止，`skip` 和 `collect` 继续后续批次。若底层只返回 `None`，仍记为 `no_response`。
+
+错误表列为 `position`（从 0 开始）、`symbol`、`market`、`code`、`kind`、`message`。`kind` 包括 `invalid_symbol`、`unsupported_market`、`missing`、`no_response`、`transport`、`protocol`、`request`。`missing` 表示未收到对应记录，不等同于代码无效。`quote_depth()` 和 `shortline_indicators()` 只接受前三种策略；需要错误表时请直接调用 `quotes_batch()`。
+
 ### 通达信财务数据读取
 
 ```python
@@ -296,6 +333,14 @@ append_minute('C:/new_tdx/vipdoc/sh/fzline/sh600036.lc5', five_minute_df, kind='
 
 更新日志
 --------
+
+### 2026-12-27（未发布）
+
+- 修复全量 K 线混入异常行、按列名展开 DataFrame 的问题；独占连接在断开失败时尝试补关套接字。
+- 修复批量快照将整批错误误报给首项的问题；增强策略按协议异常处理解压失败。
+- 全量股票 K 线、指数 K 线和历史分笔区分正常空页与读取失败，支持同站整轮重拉及总超时。
+- 批量快照增加可选的失败隔离、缺漏诊断与错误表，默认继续返回 DataFrame。
+- 结构化 F10 冷读在原生目录元数据完整时只取一次目录，再按所选栏目逐条读正文；保留旧客户端回退和 TTL 缓存。
 
 ### 2026-12-15
 

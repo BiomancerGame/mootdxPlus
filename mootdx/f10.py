@@ -53,36 +53,41 @@ class F10Client:
         return data[CATALOG_COLUMNS].reset_index(drop=True)
 
     def section(self, symbol, name):
-        catalog = self.catalog(symbol)
-        if name not in set(catalog['section']):
-            raise ValueError(f'unknown F10 section: {name}')
-        content = self.quotes.F10(symbol=symbol, name=name)
-        return pd.DataFrame(
-            [{
+        return self._load(symbol, (name,), self.catalog(symbol))
+
+    def _load(self, symbol, names, catalog):
+        selected = catalog['section'].tolist() if names is None else names
+        first = {}
+        for row in catalog.itertuples(index=False):
+            first.setdefault(row.section, row)
+        for name in selected:
+            if name not in first:
+                raise ValueError(f'unknown F10 section: {name}')
+
+        read = getattr(self.quotes, '_f10_content', None)
+        records = []
+        for name in selected:
+            if callable(read):
+                content = read(symbol, first[name])
+            else:
+                content = self.quotes.F10(symbol=symbol, name=name)
+            records.append({
                 'code': str(symbol).zfill(6),
                 'section': name,
                 'content': content,
                 'source': 'tdx_f10',
                 'fetched_at': datetime.utcnow().isoformat() + 'Z',
-            }],
-            columns=SECTION_COLUMNS,
-        )
+            })
+        return pd.DataFrame(records, columns=SECTION_COLUMNS)
 
     def sections(self, symbol, names=None):
-        names = self._names(names)
+        return self._sections(symbol, self._names(names))
+
+    def _sections(self, symbol, names, catalog=None):
         cache_key = ('f10-sections', str(symbol).zfill(6), names)
 
         def load():
-            catalog = self.catalog(symbol)
-            selected = list(catalog['section']) if names is None else list(names)
-            if names is not None:
-                known = set(catalog['section'])
-                unknown = [name for name in selected if name not in known]
-                if unknown:
-                    raise ValueError(f'unknown F10 section: {unknown[0]}')
-            if not selected:
-                return self._empty(SECTION_COLUMNS)
-            return pd.concat([self.section(symbol, name) for name in selected], ignore_index=True)
+            return self._load(symbol, names, self.catalog(symbol) if catalog is None else catalog)
 
         if self.cache is None:
             return load()
@@ -100,7 +105,7 @@ class F10Client:
         sections = self._matches(catalog, aliases)
         if sections.empty:
             return self._empty(SECTION_COLUMNS)
-        return self.sections(symbol, names=sections['section'].tolist())
+        return self._sections(symbol, self._names(sections['section']), catalog)
 
     def profile(self, symbol):
         return self._by_aliases(symbol, self.PROFILE_ALIASES)

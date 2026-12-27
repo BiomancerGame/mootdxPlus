@@ -15,6 +15,8 @@ from tenacity import wait_random
 from tqdm import tqdm
 
 from mootdx import config
+from mootdx._pagination import read_pages
+from mootdx._quote_batch import checked_quotes, legacy_quotes, validate_policy
 from mootdx.consts import MARKET_SH
 from mootdx.consts import MARKET_SZ
 from mootdx.consts import return_last_value
@@ -159,11 +161,25 @@ class StdQuotes(BaseQuotes):
         ip, port = self.server
 
         self.client = TdxHq_API(heartbeat=heartbeat, auto_retry=auto_retry, raise_exception=raise_exception)
+        self._native_client = self.client
         self.client.connect(ip, int(port), time_out=timeout)
         self.enhanced = EnhancedQuotesAdapter(base_client=self.client, timeout=timeout)
 
         global instance
         instance = self
+
+    @staticmethod
+    def _page_client():
+        return TdxHq_API(heartbeat=False, auto_retry=False, raise_exception=True)
+
+    def _read_pages(self, operation, symbol, fetch, page_size, max_pages, max_retries, total_timeout,
+                    custom=False):
+        native = not custom and self.client is getattr(self, '_native_client', None) and self.client is not None
+        return read_pages(
+            operation, symbol, fetch, client=self.client, page_size=page_size, max_pages=max_pages,
+            max_retries=max_retries, total_timeout=total_timeout, timeout=self.timeout, server=self.server,
+            factory=self._page_client if native else None,
+        )
 
     def traffic(self):
         return self.client.get_traffic_stats()
@@ -197,14 +213,28 @@ class StdQuotes(BaseQuotes):
 
         return to_data(result, symbol=symbol, client=self, **kwargs)
 
-    def quotes_batch(self, symbol=None, batch_size=80, **kwargs):
+    def quotes_batch(self, symbol=None, batch_size=80, *, on_error='legacy', **kwargs):
         """
         批量获取实时行情，自动按批拆分。
 
         :param symbol: 股票代码或股票代码列表
         :param batch_size: 每批数量，最大 80
-        :return: pd.DataFrame
+        :param on_error: legacy、raise、skip 或 collect
+        :return: collect 返回 (行情表, 错误表)，其他策略返回行情表
         """
+
+        validate_policy(on_error)
+        if on_error != 'legacy':
+            if symbol is None:
+                symbol = []
+            elif isinstance(symbol, str):
+                symbol = [symbol]
+            elif not isinstance(symbol, list):
+                raise ValueError('symbol must be a string or list')
+            size = self._page_size(batch_size, maximum=80)
+            rows, errors = checked_quotes(self.client, symbol, size, on_error)
+            data = to_data(rows, symbol=symbol, client=self, **kwargs)
+            return (data, errors) if on_error == 'collect' else data
 
         if not symbol:
             return to_data(None)
@@ -213,20 +243,7 @@ class StdQuotes(BaseQuotes):
             symbol = [symbol]
 
         batch_size = self._page_size(batch_size, maximum=80)
-        results = []
-
-        for start in range(0, len(symbol), batch_size):
-            batch = symbol[start:start + batch_size]
-
-            try:
-                markets = get_stock_markets(batch)
-                result = self.client.get_security_quotes(markets)
-            except ValidationException:
-                return to_data(None)
-
-            if result:
-                results += result
-
+        results = legacy_quotes(self.client, symbol, batch_size)
         return to_data(results, symbol=symbol, client=self, **kwargs)
 
     def quote_depth(self, symbol=None, batch_size=80, **kwargs):
@@ -238,6 +255,7 @@ class StdQuotes(BaseQuotes):
         :return: pd.DataFrame
         """
 
+        validate_policy(kwargs.get('on_error', 'legacy'), derived=True)
         data = self.quotes_batch(symbol=symbol, batch_size=batch_size, **kwargs)
 
         if data.empty:
@@ -394,7 +412,8 @@ class StdQuotes(BaseQuotes):
 
         return to_data(result, symbol=symbol, client=self, **kwargs)
 
-    def bars_all(self, symbol='000001', frequency=9, page_size=800, max_pages=200, sort=True, **kwargs):
+    def bars_all(self, symbol='000001', frequency=9, page_size=800, max_pages=200, sort=True, *,
+                 max_retries=None, total_timeout=None, **kwargs):
         """
         分页获取全量 K 线数据。
 
@@ -403,30 +422,20 @@ class StdQuotes(BaseQuotes):
         :param page_size: 每页数量，最大 800
         :param max_pages: 最大页数
         :param sort: 是否按时间升序排序
+        :param max_retries: 网络故障时额外整轮读取次数；默认随 auto_retry 开关取 2 或 0
+        :param total_timeout: 连接和所有分页共用的秒数预算
         :return: pd.DataFrame
         """
 
         page_size = self._page_size(page_size)
         frequency = get_frequency(frequency)
         market = get_stock_market(symbol)
-        results = []
-        page = 0
 
-        while max_pages is None or page < max_pages:
-            start = page * page_size
-            result = self.client.get_security_bars(int(frequency), int(market), str(symbol), int(start), int(page_size))
+        def fetch(conn, start):
+            return conn.get_security_bars(int(frequency), int(market), str(symbol), start, page_size)
 
-            if not result:
-                break
-
-            results += result
-            page += 1
-
-            if len(result) < page_size:
-                break
-        else:
-            raise RuntimeError('bars_all reached max_pages before the server returned a short page')
-
+        pages = self._read_pages('bars_all', symbol, fetch, page_size, max_pages, max_retries, total_timeout)
+        results = [row for page in pages for row in page]
         data = to_data(results, symbol=symbol, client=self, **kwargs)
 
         if sort and not data.empty:
@@ -496,7 +505,8 @@ class StdQuotes(BaseQuotes):
 
         return to_data(result, symbol=symbol, client=self, **kwargs)
 
-    def index_bars_all(self, symbol='000001', frequency=9, page_size=800, max_pages=200, sort=True, **kwargs):
+    def index_bars_all(self, symbol='000001', frequency=9, page_size=800, max_pages=200, sort=True, *,
+                       max_retries=None, total_timeout=None, **kwargs):
         """
         分页获取指数全量 K 线数据。
 
@@ -505,30 +515,20 @@ class StdQuotes(BaseQuotes):
         :param page_size: 每页数量，最大 800
         :param max_pages: 最大页数
         :param sort: 是否按时间升序排序
+        :param max_retries: 网络故障时额外整轮读取次数；默认随 auto_retry 开关取 2 或 0
+        :param total_timeout: 连接和所有分页共用的秒数预算
         :return: pd.DataFrame
         """
 
         page_size = self._page_size(page_size)
         frequency = get_frequency(frequency)
         market = (MARKET_SZ, MARKET_SH)[symbol[:2] in ['00', '88', '99']]
-        results = []
-        page = 0
 
-        while max_pages is None or page < max_pages:
-            start = page * page_size
-            result = self.client.get_index_bars(int(frequency), int(market), str(symbol), int(start), int(page_size))
+        def fetch(conn, start):
+            return conn.get_index_bars(int(frequency), int(market), str(symbol), start, page_size)
 
-            if not result:
-                break
-
-            results += result
-            page += 1
-
-            if len(result) < page_size:
-                break
-        else:
-            raise RuntimeError('index_bars_all reached max_pages before the server returned a short page')
-
+        pages = self._read_pages('index_bars_all', symbol, fetch, page_size, max_pages, max_retries, total_timeout)
+        results = [row for page in pages for row in page]
         data = to_data(results, symbol=symbol, client=self, **kwargs)
 
         if sort and not data.empty:
@@ -649,14 +649,21 @@ class StdQuotes(BaseQuotes):
         :return: pd.dataFrame or None
         """
 
+        result = self._transaction_page(self.client, symbol, start, offset, date)
+        return self._transaction_data(result, symbol, start, date, **kwargs)
+
+    @staticmethod
+    def _transaction_page(conn, symbol, start, offset, date):
         market = get_stock_market(symbol, string=False)
 
         if market not in [0, 1]:
             raise MootdxValidationException('市场代码错误, 目前只支持沪深市场')
 
-        result = self.client.get_history_transaction_data(
+        return conn.get_history_transaction_data(
             market=market, code=symbol, start=start, count=offset, date=int(date)
         )
+
+    def _transaction_data(self, result, symbol, start, date, **kwargs):
         data = to_data(result, symbol=symbol, client=self, **kwargs)
 
         if data.empty:
@@ -671,7 +678,8 @@ class StdQuotes(BaseQuotes):
         )
         return data.set_index('datetime', drop=False, inplace=False)
 
-    def transactions_all(self, symbol='', date='20170209', page_size=800, max_pages=100, sort=True, **kwargs):
+    def transactions_all(self, symbol='', date='20170209', page_size=800, max_pages=100, sort=True, *,
+                         max_retries=None, total_timeout=None, **kwargs):
         """
         分页获取指定日期全日历史分笔成交。
 
@@ -680,28 +688,24 @@ class StdQuotes(BaseQuotes):
         :param page_size: 每页数量，最大 800
         :param max_pages: 最大页数
         :param sort: 是否按时间升序排序
+        :param max_retries: 网络故障时额外整轮读取次数；默认随 auto_retry 开关取 2 或 0
+        :param total_timeout: 连接和所有分页共用的秒数预算
         :return: pd.DataFrame
         """
 
         page_size = self._page_size(page_size)
-        results = []
-        page = 0
+        custom = getattr(self.transactions, '__func__', None) is not StdQuotes.transactions
 
-        while max_pages is None or page < max_pages:
-            start = page * page_size
-            data = self.transactions(symbol=symbol, start=start, offset=page_size, date=date, **kwargs)
+        def fetch(conn, start):
+            if custom:
+                return self.transactions(symbol=symbol, start=start, offset=page_size, date=date, **kwargs)
+            return self._transaction_page(conn, symbol, start, page_size, date)
 
-            if data.empty:
-                break
-
-            results.append(data)
-            page += 1
-
-            if len(data) < page_size:
-                break
-        else:
-            raise RuntimeError('transactions_all reached max_pages before the server returned a short page')
-
+        pages = self._read_pages('transactions_all', symbol, fetch, page_size, max_pages, max_retries,
+                                 total_timeout, custom=custom)
+        results = pages if custom else [
+            self._transaction_data(page, symbol, i * page_size, date, **kwargs) for i, page in enumerate(pages)
+        ]
         if not results:
             return to_data(None)
 
@@ -766,6 +770,17 @@ class StdQuotes(BaseQuotes):
             )
 
         return result
+
+    def _f10_content(self, symbol, row):
+        # An overridden catalog or body may use a different data source.
+        reader = getattr(self.client, 'get_company_info_content', None)
+        if (getattr(self.F10, '__func__', None) is not StdQuotes.F10
+                or getattr(self.F10C, '__func__', None) is not StdQuotes.F10C
+                or not callable(reader) or not isinstance(row.filename, str) or not row.filename
+                or pd.isna(row.start) or pd.isna(row.length)):
+            return self.F10(symbol=symbol, name=row.section)
+        return reader(market=int(get_stock_market(symbol)), code=symbol, filename=row.filename,
+                      start=int(row.start), length=int(row.length))
 
     def f10_client(self, cache=None, ttl=300):
         """Return a structured wrapper around the legacy F10 endpoints."""

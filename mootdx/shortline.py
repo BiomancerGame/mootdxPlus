@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from mootdx._quote_batch import validate_policy
 from mootdx.logger import logger
 
 
@@ -48,6 +49,7 @@ STAT_COLUMNS = [
 
 
 def shortline_indicators(client, symbols, stats=None, batch_size=80, **kwargs):
+    validate_policy(kwargs.get('on_error', 'legacy'), derived=True)
     if not symbols:
         return pd.DataFrame(columns=SHORTLINE_COLUMNS)
 
