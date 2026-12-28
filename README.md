@@ -245,6 +245,31 @@ data, errors = client.quotes_batch(['000001', 'SH600036', 'bad'], on_error='coll
 
 错误表列为 `position`（从 0 开始）、`symbol`、`market`、`code`、`kind`、`message`。`kind` 包括 `invalid_symbol`、`unsupported_market`、`missing`、`no_response`、`transport`、`protocol`、`request`。`missing` 表示未收到对应记录，不等同于代码无效。`quote_depth()` 和 `shortline_indicators()` 只接受前三种策略；需要错误表时请直接调用 `quotes_batch()`。
 
+### 多证券全量普通 K 线
+
+`bars_batch(symbols, frequency=9, page_size=800, max_pages=200, sort=True, *, max_workers=1, max_retries=None, total_timeout=None)` 读取不复权的普通证券 K 线。传单个六位数字字符串或列表，不加市场前缀。周期可用 0–11 或已有的周期名，例如 `day` 为 9、`days` 为 4；未知名称直接报错。
+
+```python
+items = client.bars_batch(['000001', '600036', '000001'], frequency='day', max_workers=2)
+for item in items:
+    if item['error'] is not None:
+        print(item['position'], item['symbol'], item['error']['kind'])
+    elif item['data'].empty:
+        print(item['position'], item['symbol'], '正常空表')
+    else:
+        print(item['position'], item['symbol'], len(item['data']))
+```
+
+每个输入位置单独读取并按原顺序返回，包括重复代码。错误时 `data=None`，`error` 含 `kind`、`start`、`attempt`；未能定位到具体页的错误后两项为 `None`。错误不交付残页，其他位置继续。未知程序错误则等待在途任务清理后抛出，不返回部分列表。
+
+默认串行；原生客户端可设 `max_workers=2` 至 `16`，只限制本次调用的在途任务与新增分页连接，不限制累计结果内存。每只证券内部仍顺序翻页；可恢复的断线仅让该位置同站从零重读。`total_timeout` 从该位置开始分页起算，跨重试共用，不含排队及格式化，不是整批硬截止。注入客户端或覆写读取入口时串行，批层不代替自定义入口重建连接。
+
+自定义 `bars_all` 时，整批使用调用开始时绑定的入口；即使它绑定在另一实例上，也从那一实例读取。每个成功位置在下一次读取前保存一份独立的 DataFrame（包括空表），因此读取器可以复用同一张工作表。每项会多一次表复制；原生路径没有这项开销。复制不会递归克隆对象列中的可变 Python 对象。
+
+自定义入口同时可能负责读页和格式化：直接抛出的 `UnicodeError`、`struct.error` 或 `zlib.error` 不再一律当作行情协议错误，而是原样抛出并停止后续位置。标准读页边界的协议错误，以及由 tdxpy 明确包装的已知协议错误，仍按位置隔离。
+
+满页达到 `max_pages` 记为 `max_pages`；下一页起点超出协议上限 65535 则记为 `offset_limit`，不会将截断历史作为成功表。`max_pages=None` 只取消页数限制。成功表示行情服务器正常结束分页，不保证涵盖证券自上市以来的全部数据。
+
 ### 通达信财务数据读取
 
 ```python
@@ -336,6 +361,8 @@ append_minute('C:/new_tdx/vipdoc/sh/fzline/sh600036.lc5', five_minute_df, kind='
 
 ### 2026-12-27（未发布）
 
+- 修复 `bars_batch()` 自定义入口读错绑定实例、复用结果表导致不同位置串值，以及把后处理解码异常误记为协议错误的问题。
+- 新增 `StdQuotes.bars_batch()`：按输入位置读取多证券全量普通 K 线，可显式开启有界并发，仅对故障证券重拉。
 - 修复全量 K 线混入异常行、按列名展开 DataFrame 的问题；独占连接在断开失败时尝试补关套接字。
 - 修复批量快照将整批错误误报给首项的问题；增强策略按协议异常处理解压失败。
 - 全量股票 K 线、指数 K 线和历史分笔区分正常空页与读取失败，支持同站整轮重拉及总超时。

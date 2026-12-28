@@ -104,6 +104,8 @@ def read_pages(operation, symbol, fetch, *, client, page_size, max_pages, max_re
                     raise TdxConnectionError('connect failed')
                 remaining()
             while max_pages is None or len(pages) < max_pages:
+                if operation == 'bars_batch' and start > 65535:
+                    raise PaginationError(operation, symbol, start, attempt, 'offset_limit')
                 limit = remaining()
                 if factory:
                     conn.client.settimeout(limit)
@@ -114,7 +116,7 @@ def read_pages(operation, symbol, fetch, *, client, page_size, max_pages, max_re
                 if not isinstance(page, (list, tuple, DataFrame)):
                     raise PaginationError(operation, symbol, start, attempt, 'invalid_response')
                 if len(page):
-                    if operation in ('bars_all', 'index_bars_all'):
+                    if operation in ('bars_batch', 'bars_all', 'index_bars_all'):
                         page = _bar_records(page, time_key)
                         if page is None:
                             raise PaginationError(operation, symbol, start, attempt, 'invalid_response')
@@ -124,6 +126,8 @@ def read_pages(operation, symbol, fetch, *, client, page_size, max_pages, max_re
                     break
                 start += page_size
             else:
+                if operation == 'bars_batch':
+                    raise PaginationError(operation, symbol, start, attempt, 'max_pages')
                 raise RuntimeError(f'{operation} reached max_pages before the server returned a short page')
         except TRANSPORT_ERRORS + (TdxFunctionCallError,) as error:
             if not is_transport(error):

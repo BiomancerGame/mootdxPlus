@@ -1,6 +1,8 @@
 import math
 from datetime import datetime
 from datetime import timedelta
+from inspect import getattr_static
+from types import MethodType
 
 import pandas
 import pandas as pd
@@ -15,6 +17,7 @@ from tenacity import wait_random
 from tqdm import tqdm
 
 from mootdx import config
+from mootdx._bars_batch import read_override, read_request, run_bars_batch
 from mootdx._pagination import read_pages
 from mootdx._quote_batch import checked_quotes, legacy_quotes, validate_policy
 from mootdx.consts import MARKET_SH
@@ -427,6 +430,11 @@ class StdQuotes(BaseQuotes):
         :return: pd.DataFrame
         """
 
+        return self._read_bars_all('bars_all', symbol, frequency, page_size, max_pages, sort,
+                                   max_retries, total_timeout, kwargs)
+
+    def _read_bars_all(self, operation, symbol, frequency, page_size, max_pages, sort,
+                       max_retries, total_timeout, kwargs):
         page_size = self._page_size(page_size)
         frequency = get_frequency(frequency)
         market = get_stock_market(symbol)
@@ -434,7 +442,11 @@ class StdQuotes(BaseQuotes):
         def fetch(conn, start):
             return conn.get_security_bars(int(frequency), int(market), str(symbol), start, page_size)
 
-        pages = self._read_pages('bars_all', symbol, fetch, page_size, max_pages, max_retries, total_timeout)
+        if operation == 'bars_batch':
+            pages = read_request(self._read_pages, operation, symbol, fetch, page_size, max_pages,
+                                 max_retries, total_timeout)
+        else:
+            pages = self._read_pages(operation, symbol, fetch, page_size, max_pages, max_retries, total_timeout)
         results = [row for page in pages for row in page]
         data = to_data(results, symbol=symbol, client=self, **kwargs)
 
@@ -442,6 +454,30 @@ class StdQuotes(BaseQuotes):
             return data.sort_index()
 
         return data
+
+    def bars_batch(self, symbols, frequency=9, page_size=800, max_pages=200, sort=True, *,
+                   max_workers=1, max_retries=None, total_timeout=None):
+        """Fetch complete unadjusted bars, returning one data/error record per input position."""
+        # A getter can replace its own declaration while binding the reader for this batch.
+        standard_decl = ('bars_all' not in vars(self)
+                         and getattr_static(type(self), 'bars_all', None) is _STANDARD_BARS_ALL)
+        bound_reader = self.bars_all
+        custom = (not standard_decl or type(bound_reader) is not MethodType or bound_reader.__self__ is not self
+                  or bound_reader.__func__ is not _STANDARD_BARS_ALL)
+        parallel = (type(self) is StdQuotes and not custom and self.client is not None
+                    and self.client is getattr(self, '_native_client', None)
+                    and all(name not in vars(self) and getattr(StdQuotes, name) is original
+                            for name, original in _STANDARD_READ_HOOKS.items()))
+
+        def read(**options):
+            if custom:
+                return read_override(bound_reader, **options)
+            if self.client is None:
+                raise RuntimeError('bars_batch requires a client')
+            return self._read_bars_all('bars_batch', kwargs={}, **options)
+
+        return run_bars_batch(self, symbols, read, parallel, frequency, page_size, max_pages, sort,
+                              max_workers, max_retries, total_timeout)
 
     def stock_count(self, market=MARKET_SH):
         """
@@ -959,6 +995,11 @@ class StdQuotes(BaseQuotes):
 
         result = self.client.get_and_parse_block_info(tofile)
         return to_data(result, **kwargs)
+
+
+_STANDARD_BARS_ALL = StdQuotes.bars_all
+_STANDARD_READ_HOOKS = {name: getattr(StdQuotes, name) for name in
+                        ('_read_bars_all', '_read_pages', '_page_client', '_page_size')}
 
 
 class ExtQuotes(BaseQuotes):
